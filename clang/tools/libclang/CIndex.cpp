@@ -4746,47 +4746,45 @@ static const ExprEvalResult *evaluateExpr(Expr *expr, CXCursor C) {
     return result.release();
   }
 
-  if (expr->getStmtClass() == Stmt::ImplicitCastExprClass) {
-    const auto *I = cast<ImplicitCastExpr>(expr);
-    auto *subExpr = I->getSubExprAsWritten()->IgnoreParens();
-    if (subExpr->getStmtClass() == Stmt::StringLiteralClass ||
-        subExpr->getStmtClass() == Stmt::ObjCStringLiteralClass) {
-      const StringLiteral *StrE = nullptr;
-      const ObjCStringLiteral *ObjCExpr;
-      ObjCExpr = dyn_cast<ObjCStringLiteral>(subExpr);
+  // Find literals in array initializers, pointer initializers (const char *,
+  // const void *, etc.), and implicit constructor conversions.
+  const Expr *Written = expr;
+  if (const auto *Cast = dyn_cast<ImplicitCastExpr>(expr))
+    Written = Cast->getSubExprAsWritten()->IgnoreParens();
 
-      if (ObjCExpr) {
-        StrE = ObjCExpr->getString();
-        result->EvalType = CXEval_ObjCStrLiteral;
-      } else {
-        StrE = cast<StringLiteral>(subExpr);
-        result->EvalType = CXEval_StrLiteral;
+  const auto *Literal = dyn_cast<StringLiteral>(Written);
+  CXEvalResultKind StringKind = CXEval_StrLiteral;
+  int64_t Offset = 0;
+  if (const auto *ObjC = dyn_cast<ObjCStringLiteral>(Written)) {
+    // Unwrap the literal and retain the Objective-C result kind.
+    Literal = ObjC->getString();
+    StringKind = CXEval_ObjCStrLiteral;
+  } else if (const auto *Op = dyn_cast<BinaryOperator>(Written);
+             Op && Op->isAdditiveOp() && ER.Val.isLValue()) {
+    // Handle pointer arithmetic such as "hello" + 1 or ("hello" + 2) - 1.
+    const QualType Pointee = expr->getType()->getPointeeType();
+    if (!Pointee.isNull() && (Pointee->isCharType() || Pointee->isChar8Type() ||
+                              Pointee->isVoidType())) {
+      const auto *Base = dyn_cast_or_null<StringLiteral>(
+          ER.Val.getLValueBase().dyn_cast<const Expr *>());
+      if (Base && Base->getCharByteWidth() == 1) {
+        Literal = Base;
+        Offset = ER.Val.getLValueOffset().getQuantity();
       }
-
-      std::string strRef(StrE->getString().str());
-      result->EvalData.stringVal = new char[strRef.size() + 1];
-      strncpy(result->EvalData.stringVal, strRef.c_str(), strRef.size());
-      result->EvalData.stringVal[strRef.size()] = '\0';
-      return result.release();
     }
-  } else if (expr->getStmtClass() == Stmt::ObjCStringLiteralClass ||
-             expr->getStmtClass() == Stmt::StringLiteralClass) {
-    const StringLiteral *StrE = nullptr;
-    const ObjCStringLiteral *ObjCExpr;
-    ObjCExpr = dyn_cast<ObjCStringLiteral>(expr);
+  }
 
-    if (ObjCExpr) {
-      StrE = ObjCExpr->getString();
-      result->EvalType = CXEval_ObjCStrLiteral;
-    } else {
-      StrE = cast<StringLiteral>(expr);
-      result->EvalType = CXEval_StrLiteral;
-    }
-
-    std::string strRef(StrE->getString().str());
-    result->EvalData.stringVal = new char[strRef.size() + 1];
-    strncpy(result->EvalData.stringVal, strRef.c_str(), strRef.size());
-    result->EvalData.stringVal[strRef.size()] = '\0';
+  if (Literal) {
+    const llvm::StringRef Bytes = Literal->getString();
+    // Reject negative offsets (before the string) or offsets past the
+    // null terminator.
+    if (Offset < 0 || static_cast<uint64_t>(Offset) > Bytes.size())
+      return nullptr;
+    const std::string Text = Bytes.substr(Offset).str();
+    result->EvalType = StringKind;
+    result->EvalData.stringVal = new char[Text.size() + 1];
+    strncpy(result->EvalData.stringVal, Text.c_str(), Text.size());
+    result->EvalData.stringVal[Text.size()] = '\0';
     return result.release();
   }
 
