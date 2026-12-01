@@ -32,6 +32,7 @@
 #include "clang/AST/OpenMPClause.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/StmtVisitor.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticCategories.h"
 #include "clang/Basic/DiagnosticIDs.h"
@@ -4607,28 +4608,15 @@ unsigned clang_Cursor_isFunctionInlined(CXCursor C) {
   return FD->isInlined();
 }
 
-static StringLiteral *getCFSTR_value(CallExpr *callExpr) {
-  if (callExpr->getNumArgs() != 1) {
+static const StringLiteral *getCFSTR_value(const CallExpr *Call) {
+  const FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee ||
+      Callee->getBuiltinID() !=
+          Builtin::BI__builtin___CFStringMakeConstantString ||
+      Call->getNumArgs() != 1)
     return nullptr;
-  }
 
-  StringLiteral *S = nullptr;
-  auto *arg = callExpr->getArg(0);
-  if (arg->getStmtClass() == Stmt::ImplicitCastExprClass) {
-    ImplicitCastExpr *I = static_cast<ImplicitCastExpr *>(arg);
-    auto *subExpr = I->getSubExprAsWritten();
-
-    if (subExpr->getStmtClass() != Stmt::StringLiteralClass) {
-      return nullptr;
-    }
-
-    S = static_cast<StringLiteral *>(I->getSubExprAsWritten());
-  } else if (arg->getStmtClass() == Stmt::StringLiteralClass) {
-    S = static_cast<StringLiteral *>(callExpr->getArg(0));
-  } else {
-    return nullptr;
-  }
-  return S;
+  return dyn_cast<StringLiteral>(Call->getArg(0)->IgnoreParenImpCasts());
 }
 
 struct ExprEvalResult {
@@ -4714,8 +4702,6 @@ static const ExprEvalResult *evaluateExpr(Expr *expr, CXCursor C) {
   if (!expr->EvaluateAsRValue(ER, ctx))
     return nullptr;
 
-  QualType rettype;
-  CallExpr *callExpr;
   auto result = std::make_unique<ExprEvalResult>();
   result->EvalType = CXEval_UnExposed;
   result->IsUnsignedInt = false;
@@ -4746,106 +4732,65 @@ static const ExprEvalResult *evaluateExpr(Expr *expr, CXCursor C) {
     return result.release();
   }
 
-  if (expr->getStmtClass() == Stmt::ImplicitCastExprClass) {
-    const auto *I = cast<ImplicitCastExpr>(expr);
-    auto *subExpr = I->getSubExprAsWritten()->IgnoreParens();
-    if (subExpr->getStmtClass() == Stmt::StringLiteralClass ||
-        subExpr->getStmtClass() == Stmt::ObjCStringLiteralClass) {
-      const StringLiteral *StrE = nullptr;
-      const ObjCStringLiteral *ObjCExpr;
-      ObjCExpr = dyn_cast<ObjCStringLiteral>(subExpr);
-
-      if (ObjCExpr) {
-        StrE = ObjCExpr->getString();
-        result->EvalType = CXEval_ObjCStrLiteral;
-      } else {
-        StrE = cast<StringLiteral>(subExpr);
-        result->EvalType = CXEval_StrLiteral;
-      }
-
-      std::string strRef(StrE->getString().str());
-      result->EvalData.stringVal = new char[strRef.size() + 1];
-      strncpy(result->EvalData.stringVal, strRef.c_str(), strRef.size());
-      result->EvalData.stringVal[strRef.size()] = '\0';
-      return result.release();
-    }
-  } else if (expr->getStmtClass() == Stmt::ObjCStringLiteralClass ||
-             expr->getStmtClass() == Stmt::StringLiteralClass) {
-    const StringLiteral *StrE = nullptr;
-    const ObjCStringLiteral *ObjCExpr;
-    ObjCExpr = dyn_cast<ObjCStringLiteral>(expr);
-
-    if (ObjCExpr) {
-      StrE = ObjCExpr->getString();
-      result->EvalType = CXEval_ObjCStrLiteral;
-    } else {
-      StrE = cast<StringLiteral>(expr);
-      result->EvalType = CXEval_StrLiteral;
-    }
-
-    std::string strRef(StrE->getString().str());
-    result->EvalData.stringVal = new char[strRef.size() + 1];
-    strncpy(result->EvalData.stringVal, strRef.c_str(), strRef.size());
-    result->EvalData.stringVal[strRef.size()] = '\0';
+  auto ReturnString = [&](llvm::StringRef Text, CXEvalResultKind Kind) {
+    result->EvalType = Kind;
+    result->EvalData.stringVal = new char[Text.size() + 1];
+    llvm::copy(Text, result->EvalData.stringVal);
+    result->EvalData.stringVal[Text.size()] = '\0';
     return result.release();
+  };
+  auto IsByteChar = [](QualType Ty) {
+    return Ty->isCharType() || Ty->isChar8Type();
+  };
+
+  const APValue &Val = ER.Val;
+  if (Val.isArray()) {
+    const auto *Array = ctx.getAsArrayType(expr->getType());
+    if (Array && IsByteChar(Array->getElementType())) {
+      std::string Text;
+      // APValue may store the remaining array elements as a single filler.
+      const unsigned Initialized = Val.getArrayInitializedElts();
+      for (unsigned I = 0, Size = Val.getArraySize(); I != Size; ++I) {
+        const APValue &Element = I < Initialized ? Val.getArrayInitializedElt(I)
+                                                 : Val.getArrayFiller();
+        const auto Byte = Element.getInt().getZExtValue();
+        if (Byte == 0)
+          break;
+        Text.push_back(static_cast<char>(Byte));
+      }
+      return ReturnString(Text, CXEval_StrLiteral);
+    }
+  } else if (Val.isLValue()) {
+    const auto *Base = Val.getLValueBase().dyn_cast<const Expr *>();
+    const int64_t Offset = Val.getLValueOffset().getQuantity();
+    if (const auto *Literal = dyn_cast_or_null<StringLiteral>(Base)) {
+      if (const auto *Ptr = expr->getType()->getAs<PointerType>();
+          Ptr && Literal->getCharByteWidth() == 1) {
+        const QualType Pointee = Ptr->getPointeeType();
+        const llvm::StringRef Bytes = Literal->getString();
+        // Reject offsets before the string or past its null terminator.
+        if ((IsByteChar(Pointee) || Pointee->isVoidType()) && Offset >= 0 &&
+            static_cast<uint64_t>(Offset) <= Bytes.size())
+          return ReturnString(Bytes.substr(Offset), CXEval_StrLiteral);
+      }
+    } else if (Offset == 0) {
+      // Objective-C and CFString values refer to the whole string object.
+      if (const auto *ObjC = dyn_cast_or_null<ObjCStringLiteral>(Base)) {
+        const StringLiteral *Literal = ObjC->getString();
+        if (Literal->getCharByteWidth() == 1)
+          return ReturnString(Literal->getString(), CXEval_ObjCStrLiteral);
+      } else if (const auto *Call = dyn_cast_or_null<CallExpr>(Base)) {
+        if (const auto *Literal = getCFSTR_value(Call);
+            Literal && Literal->getCharByteWidth() == 1)
+          return ReturnString(Literal->getString(), CXEval_CFStr);
+      }
+    }
   }
 
-  if (expr->getStmtClass() == Stmt::CStyleCastExprClass) {
-    CStyleCastExpr *CC = static_cast<CStyleCastExpr *>(expr);
-
-    rettype = CC->getType();
-    if (rettype.getAsString() == "CFStringRef" &&
-        CC->getSubExpr()->getStmtClass() == Stmt::CallExprClass) {
-
-      callExpr = static_cast<CallExpr *>(CC->getSubExpr());
-      StringLiteral *S = getCFSTR_value(callExpr);
-      if (S) {
-        std::string strLiteral(S->getString().str());
-        result->EvalType = CXEval_CFStr;
-
-        result->EvalData.stringVal = new char[strLiteral.size() + 1];
-        strncpy(result->EvalData.stringVal, strLiteral.c_str(),
-                strLiteral.size());
-        result->EvalData.stringVal[strLiteral.size()] = '\0';
-        return result.release();
-      }
-    }
-
-  } else if (expr->getStmtClass() == Stmt::CallExprClass) {
-    callExpr = static_cast<CallExpr *>(expr);
-    rettype = callExpr->getCallReturnType(ctx);
-
-    if (rettype->isVectorType() || callExpr->getNumArgs() > 1)
-      return nullptr;
-
-    if (rettype->isIntegralType(ctx) || rettype->isRealFloatingType()) {
-      if (callExpr->getNumArgs() == 1 &&
-          !callExpr->getArg(0)->getType()->isIntegralType(ctx))
-        return nullptr;
-    } else if (rettype.getAsString() == "CFStringRef") {
-
-      StringLiteral *S = getCFSTR_value(callExpr);
-      if (S) {
-        std::string strLiteral(S->getString().str());
-        result->EvalType = CXEval_CFStr;
-        result->EvalData.stringVal = new char[strLiteral.size() + 1];
-        strncpy(result->EvalData.stringVal, strLiteral.c_str(),
-                strLiteral.size());
-        result->EvalData.stringVal[strLiteral.size()] = '\0';
-        return result.release();
-      }
-    }
-  } else if (expr->getStmtClass() == Stmt::DeclRefExprClass) {
-    DeclRefExpr *D = static_cast<DeclRefExpr *>(expr);
-    ValueDecl *V = D->getDecl();
-    if (V->getKind() == Decl::Function) {
-      std::string strName = V->getNameAsString();
-      result->EvalType = CXEval_Other;
-      result->EvalData.stringVal = new char[strName.size() + 1];
-      strncpy(result->EvalData.stringVal, strName.c_str(), strName.size());
-      result->EvalData.stringVal[strName.size()] = '\0';
-      return result.release();
-    }
+  if (const auto *Ref = dyn_cast<DeclRefExpr>(expr)) {
+    const ValueDecl *Decl = Ref->getDecl();
+    if (Decl->getKind() == Decl::Function)
+      return ReturnString(Decl->getNameAsString(), CXEval_Other);
   }
 
   return nullptr;
